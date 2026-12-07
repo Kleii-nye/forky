@@ -1,11 +1,13 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
+//! local and active (a full, owned game); by default the user owns no
+//! add-ons (set `LARP_LICENSES=all` to grant add-on/durable licences);
+//! what needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -65,6 +67,21 @@ static QUERY_CALL: u8 = 0;
 static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
 
+/// Whether `LARP_LICENSES=all` is active, granting all durable and package
+/// add-on licences offline.
+fn all_licenses() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| {
+        let all = std::env::var("LARP_LICENSES")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"));
+        if all {
+            println!("store          licenses = all (LARP_LICENSES=all)");
+            tracing::info!("store: LARP_LICENSES=all, granting add-on/durable licenses");
+        }
+        all
+    })
+}
+
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
     tracing::debug!(what, "store call: offline");
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
@@ -89,7 +106,7 @@ extern "system" fn associated_products_async(
     offline(block, "associated products")
 }
 
-/// The user owns no add-ons: an empty query.
+/// The user owns no catalog-enumerated add-ons offline: an empty query.
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
@@ -131,28 +148,37 @@ fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
         Ok(xasync::bytes(license)),
     )
 }
-/// Only the game's own package is installed, so only its licence is valid.
+/// Only the game's own package is installed by default; with
+/// `LARP_LICENSES=all`, all queried package licences are reported valid.
 extern "system" fn license_for_package_async(
     _: This,
     _: Handle,
     package: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
-    license_for(ours, block)
+    let owned = all_licenses() || text(package).is_some_and(|p| p == xpackage::identifier());
+    tracing::debug!(
+        package = text(package).unwrap_or_default(),
+        owned,
+        "store: package license"
+    );
+    license_for(owned, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// By default the user owns no durables; with `LARP_LICENSES=all`, every
+/// durable licence query returns a valid handle.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let owned = all_licenses();
     tracing::debug!(
         store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
+        owned,
+        "store: durable license"
     );
-    license_for(false, block)
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
